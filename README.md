@@ -45,9 +45,9 @@ println!("Estimated Jaccard: {:.3}", a.jaccard(&b));
 
 // Bloom filter with ternary membership
 let mut bf = TernaryBloomFilter::new(4096, 3);
-bf.insert_slice(&[POS, NEG, ZERO]);
-assert!(!bf.is_absent(POS));
-assert!(bf.is_absent(NEG)); // single trits may collide; use larger filters
+bf.insert_slice(&[POS, ZERO]);
+assert!(!bf.is_absent(POS));  // inserted -> not absent
+assert!(bf.is_absent(NEG));   // never inserted -> absent (filter is sparse)
 println!("Estimated FPR: {:.4}", bf.estimated_fpr());
 
 // Locality-sensitive hashing
