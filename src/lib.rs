@@ -536,12 +536,18 @@ mod tests {
         assert_eq!(h.finish(), 0);
     }
 
+    /// Determinism AND a pinned known value. The reference (2720785185) was
+    /// produced by an independent Python implementation of the documented spec
+    /// (base 31, mod 2^61-1, additive value mapped+1), so a regression in the
+    /// hash arithmetic actually fails here instead of merely asserting
+    /// `f(x) == f(x)`.
     #[test]
     fn test_hash_deterministic() {
         let data: Vec<Trit> = vec![1, 0, -1, 1, 1, 0, -1];
         let h1 = TernaryHash::hash_slice(&data);
         let h2 = TernaryHash::hash_slice(&data);
         assert_eq!(h1, h2);
+        assert_eq!(h1, 2_720_785_185);
     }
 
     #[test]
@@ -808,10 +814,18 @@ mod tests {
 
     // --- Fingerprint tests ---
 
+    /// Determinism AND a pinned known FNV-1a value. The reference (2726028260)
+    /// was produced by an independent Python FNV-1a implementation (offset
+    /// basis 0x811c9dc5, prime 0x01000193, byte = trit+1), so a broken
+    /// fingerprint actually fails here rather than merely asserting
+    /// `f(x) == f(x)`.
     #[test]
     fn test_fingerprint32_deterministic() {
         let d: Vec<Trit> = vec![1, 0, -1];
         assert_eq!(fingerprint32(&d), fingerprint32(&d));
+        assert_eq!(fingerprint32(&d), 2_726_028_260);
+        // Empty input must return the unchanged FNV offset basis.
+        assert_eq!(fingerprint32(&[]), 0x811c9dc5);
     }
 
     #[test]
