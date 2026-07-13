@@ -50,7 +50,14 @@ impl TernaryHash {
     /// Update the hash with a single trit.
     pub fn update(&mut self, trit: Trit) {
         let mapped = (trit + 1) as u64; // map {-1,0,+1} -> {0,1,2}
-        self.state = (self.state * self.base + mapped + 1) % self.modulus;
+                                        // The product `state * base` can exceed u64::MAX: with the default
+                                        // Mersenne modulus (2^61 - 1) `state` may be as large as ~2^61, and
+                                        // multiplying by `base` (31) yields up to ~31 * 2^61 > 2^64, which
+                                        // overflows and panics in debug builds. Widening to u128 lets us take
+                                        // the modulus without overflow for any `state < modulus` and any base
+                                        // that fits in u64.
+        self.state = ((self.state as u128 * self.base as u128 + mapped as u128 + 1)
+            % self.modulus as u128) as u64;
     }
 
     /// Update the hash with a slice of trits.
@@ -189,7 +196,7 @@ pub struct TernaryBloomFilter {
 impl TernaryBloomFilter {
     /// Create a new bloom filter with `num_bits` bits and `num_hashes` hash functions.
     pub fn new(num_bits: usize, num_hashes: usize) -> Self {
-        let num_words = (num_bits + 63) / 64;
+        let num_words = num_bits.div_ceil(64);
         Self {
             bits: vec![0u64; num_words],
             num_bits,
@@ -308,10 +315,10 @@ impl TernaryLSH {
         let mut bands = Vec::with_capacity(self.num_bands);
         for band in 0..self.num_bands {
             let mut h: u64 = (band as u64).wrapping_mul(0x9e3779b97f4a7c15);
-            let start = band * self.rows_per_band;
-            let end = start + self.rows_per_band;
-            for i in start..end.min(trits.len()) {
-                let v = (trits[i] + 1) as u64;
+            let start = (band * self.rows_per_band).min(trits.len());
+            let end = (start + self.rows_per_band).min(trits.len());
+            for &t in &trits[start..end] {
+                let v = (t + 1) as u64;
                 h = h.wrapping_mul(31).wrapping_add(v + 1);
             }
             bands.push(h);
@@ -433,8 +440,18 @@ impl TernarySketch {
             .zip(other.counts.iter())
             .map(|(a, b)| (*a as f64) * (*b as f64))
             .sum();
-        let norm_a: f64 = self.counts.iter().map(|c| (*c as f64).powi(2)).sum::<f64>().sqrt();
-        let norm_b: f64 = other.counts.iter().map(|c| (*c as f64).powi(2)).sum::<f64>().sqrt();
+        let norm_a: f64 = self
+            .counts
+            .iter()
+            .map(|c| (*c as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let norm_b: f64 = other
+            .counts
+            .iter()
+            .map(|c| (*c as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
         if norm_a == 0.0 || norm_b == 0.0 {
             0.0
         } else {
@@ -519,12 +536,18 @@ mod tests {
         assert_eq!(h.finish(), 0);
     }
 
+    /// Determinism AND a pinned known value. The reference (2720785185) was
+    /// produced by an independent Python implementation of the documented spec
+    /// (base 31, mod 2^61-1, additive value mapped+1), so a regression in the
+    /// hash arithmetic actually fails here instead of merely asserting
+    /// `f(x) == f(x)`.
     #[test]
     fn test_hash_deterministic() {
         let data: Vec<Trit> = vec![1, 0, -1, 1, 1, 0, -1];
         let h1 = TernaryHash::hash_slice(&data);
         let h2 = TernaryHash::hash_slice(&data);
         assert_eq!(h1, h2);
+        assert_eq!(h1, 2_720_785_185);
     }
 
     #[test]
@@ -550,6 +573,59 @@ mod tests {
         assert_eq!(h.finish(), 0);
     }
 
+    /// Regression for a debug-build overflow panic: with the default Mersenne
+    /// modulus (2^61 - 1) and base 31, the intermediate `state * base` exceeds
+    /// u64::MAX once the sequence is long enough. The expected value below was
+    /// computed by an independent Python reference implementation.
+    #[test]
+    fn test_hash_long_sequence_no_overflow() {
+        // 100 trits cycling [1, 0, -1]; previously panicked with
+        // "attempt to multiply with overflow".
+        let data: Vec<Trit> = (0..100).map(|i| (i % 3) as i8 - 1).collect();
+        let h = TernaryHash::hash_slice(&data);
+        // Independent reference value: thash(cycle [1,0,-1] x100) mod (2^61-1).
+        assert_eq!(h, 558637143910962804);
+
+        // A second long input (64 alternating +1/-1) for good measure.
+        let alt: Vec<Trit> = (0..64).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect();
+        assert_eq!(TernaryHash::hash_slice(&alt), 349082767597511766);
+    }
+
+    /// Incremental (split) updates must equal a single one-shot hash. This is a
+    /// real invariant the README relies on but no test previously exercised.
+    #[test]
+    fn test_hash_incremental_equals_oneshot() {
+        let data: Vec<Trit> = vec![1, 0, -1, 1, 1, 0, -1, 1, 0, -1, 1];
+        let oneshot = TernaryHash::hash_slice(&data);
+
+        let mut h = TernaryHash::new();
+        h.update_slice(&data[..3]);
+        h.update_slice(&data[3..7]);
+        h.update_slice(&data[7..]);
+        assert_eq!(h.finish(), oneshot);
+    }
+
+    /// `with_params` constructs a hasher with a custom base/modulus; verify it
+    /// actually produces a different, well-defined result (previously untested
+    /// branch).
+    #[test]
+    fn test_hash_with_params() {
+        // base 5, modulus 997 (a small prime) so we can hand-verify.
+        // [1,0,-1] -> mapped+1 = {3,2,1}
+        //   state = ((0*5 + 3) % 997) = 3
+        //   state = ((3*5 + 2) % 997) = 17
+        //   state = ((17*5 + 1) % 997) = 86
+        let mut h = TernaryHash::with_params(5, 997);
+        h.update_slice(&[1, 0, -1]);
+        assert_eq!(h.finish(), 86);
+
+        // Different params than the default must give a different hash for the
+        // same input (the branches are genuinely distinct code paths).
+        let mut custom = TernaryHash::with_params(5, 997);
+        custom.update_slice(&[1, 0, -1]);
+        assert_ne!(custom.finish(), TernaryHash::hash_slice(&[1, 0, -1]));
+    }
+
     // --- MinHash tests ---
 
     #[test]
@@ -572,7 +648,11 @@ mod tests {
             b.push(-1);
         }
         let sim = a.jaccard(&b);
-        assert!(sim < 0.5, "disjoint sets should have low similarity, got {}", sim);
+        assert!(
+            sim < 0.5,
+            "disjoint sets should have low similarity, got {}",
+            sim
+        );
     }
 
     #[test]
@@ -734,10 +814,18 @@ mod tests {
 
     // --- Fingerprint tests ---
 
+    /// Determinism AND a pinned known FNV-1a value. The reference (2726028260)
+    /// was produced by an independent Python FNV-1a implementation (offset
+    /// basis 0x811c9dc5, prime 0x01000193, byte = trit+1), so a broken
+    /// fingerprint actually fails here rather than merely asserting
+    /// `f(x) == f(x)`.
     #[test]
     fn test_fingerprint32_deterministic() {
         let d: Vec<Trit> = vec![1, 0, -1];
         assert_eq!(fingerprint32(&d), fingerprint32(&d));
+        assert_eq!(fingerprint32(&d), 2_726_028_260);
+        // Empty input must return the unchanged FNV offset basis.
+        assert_eq!(fingerprint32(&[]), 0x811c9dc5);
     }
 
     #[test]
