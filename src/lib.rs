@@ -49,13 +49,13 @@ impl TernaryHash {
 
     /// Update the hash with a single trit.
     pub fn update(&mut self, trit: Trit) {
-        let mapped = (trit + 1) as u64; // map {-1,0,+1} -> {0,1,2}
-                                        // The product `state * base` can exceed u64::MAX: with the default
-                                        // Mersenne modulus (2^61 - 1) `state` may be as large as ~2^61, and
-                                        // multiplying by `base` (31) yields up to ~31 * 2^61 > 2^64, which
-                                        // overflows and panics in debug builds. Widening to u128 lets us take
-                                        // the modulus without overflow for any `state < modulus` and any base
-                                        // that fits in u64.
+        let mapped = (trit as i64 + 1) as u64; // map {-1,0,+1} -> {0,1,2}
+                                               // The product `state * base` can exceed u64::MAX: with the default
+                                               // Mersenne modulus (2^61 - 1) `state` may be as large as ~2^61, and
+                                               // multiplying by `base` (31) yields up to ~31 * 2^61 > 2^64, which
+                                               // overflows and panics in debug builds. Widening to u128 lets us take
+                                               // the modulus without overflow for any `state < modulus` and any base
+                                               // that fits in u64.
         self.state = ((self.state as u128 * self.base as u128 + mapped as u128 + 1)
             % self.modulus as u128) as u64;
     }
@@ -122,7 +122,7 @@ impl TernaryMinHash {
     }
 
     fn hash_trit_with_seed(&self, trit: Trit, seed: u64) -> u64 {
-        let v = (trit + 1) as u64;
+        let v = (trit as i64 + 1) as u64;
         let mut h = seed.wrapping_add(v.wrapping_mul(0x517cc1b727220a95));
         h ^= h >> 33;
         h = h.wrapping_mul(0xff51afd7ed558ccd);
@@ -151,7 +151,7 @@ impl TernaryMinHash {
 
     /// Estimate Jaccard similarity with another MinHash.
     pub fn jaccard(&self, other: &TernaryMinHash) -> f64 {
-        if self.num_hashes != other.num_hashes {
+        if self.num_hashes != other.num_hashes || self.num_hashes == 0 {
             return 0.0;
         }
         let matches = self
@@ -176,7 +176,8 @@ impl TernaryMinHash {
 /// Ternary membership result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TernaryMembership {
-    /// Definitely in the set.
+    /// Definitely in the set. [`TernaryBloomFilter`] never returns this:
+    /// a Bloom filter cannot be certain of membership.
     Yes,
     /// Definitely not in the set.
     No,
@@ -195,7 +196,10 @@ pub struct TernaryBloomFilter {
 
 impl TernaryBloomFilter {
     /// Create a new bloom filter with `num_bits` bits and `num_hashes` hash functions.
+    ///
+    /// `num_bits` of 0 is treated as 1.
     pub fn new(num_bits: usize, num_hashes: usize) -> Self {
+        let num_bits = num_bits.max(1);
         let num_words = num_bits.div_ceil(64);
         Self {
             bits: vec![0u64; num_words],
@@ -206,7 +210,7 @@ impl TernaryBloomFilter {
     }
 
     fn hash_trit(&self, trit: Trit, hash_idx: usize) -> usize {
-        let v = (trit + 1) as u64;
+        let v = (trit as i64 + 1) as u64;
         let seed = hash_idx as u64;
         let mut h = v.wrapping_add(seed.wrapping_mul(0x517cc1b727220a95));
         h ^= h >> 33;
@@ -244,18 +248,15 @@ impl TernaryBloomFilter {
         }
     }
 
-    /// Check ternary membership of a trit.
+    /// Check ternary membership of a trit: `No` or `Maybe`.
     pub fn contains(&self, trit: Trit) -> TernaryMembership {
         for i in 0..self.num_hashes {
             if !self.get_bit(self.hash_trit(trit, i)) {
                 return TernaryMembership::No;
             }
         }
-        // Could be Yes or Maybe — use count heuristic
         if self.count == 0 {
             TernaryMembership::No
-        } else if self.count <= 3 {
-            TernaryMembership::Yes
         } else {
             TernaryMembership::Maybe
         }
@@ -311,33 +312,46 @@ impl TernaryLSH {
     }
 
     /// Hash a ternary vector into band signatures.
+    ///
+    /// A band past the end of the vector gets a value that depends only on the
+    /// band number, so do not treat equal raw values there as a match.
     pub fn hash(&self, trits: &[Trit]) -> Vec<u64> {
         let mut bands = Vec::with_capacity(self.num_bands);
         for band in 0..self.num_bands {
             let mut h: u64 = (band as u64).wrapping_mul(0x9e3779b97f4a7c15);
-            let start = (band * self.rows_per_band).min(trits.len());
-            let end = (start + self.rows_per_band).min(trits.len());
-            for &t in &trits[start..end] {
-                let v = (t + 1) as u64;
-                h = h.wrapping_mul(31).wrapping_add(v + 1);
+            for &t in self.band(trits, band) {
+                let v = (t as i64 + 1) as u64;
+                h = h.wrapping_mul(31).wrapping_add(v.wrapping_add(1));
             }
             bands.push(h);
         }
         bands
     }
 
-    /// Check if two ternary vectors are candidates for being similar.
+    /// The trits of `trits` that fall in `band`; empty past the end.
+    fn band<'a>(&self, trits: &'a [Trit], band: usize) -> &'a [Trit] {
+        let start = band.saturating_mul(self.rows_per_band).min(trits.len());
+        let end = start.saturating_add(self.rows_per_band).min(trits.len());
+        &trits[start..end]
+    }
+
+    /// Check if two ternary vectors are candidates for being similar:
+    /// at least one band matches (see [`matching_bands`](Self::matching_bands)).
     pub fn are_candidates(&self, a: &[Trit], b: &[Trit]) -> bool {
-        let ha = self.hash(a);
-        let hb = self.hash(b);
-        ha.iter().zip(hb.iter()).any(|(x, y)| x == y)
+        self.matching_bands(a, b) > 0
     }
 
     /// Return the number of matching bands (approximate similarity).
+    ///
+    /// A band matches when both vectors have at least one trit in it and those
+    /// trits are equal. A band past the end of both vectors does not count.
     pub fn matching_bands(&self, a: &[Trit], b: &[Trit]) -> usize {
-        let ha = self.hash(a);
-        let hb = self.hash(b);
-        ha.iter().zip(hb.iter()).filter(|(x, y)| x == y).count()
+        (0..self.num_bands)
+            .filter(|&i| {
+                let x = self.band(a, i);
+                !x.is_empty() && x == self.band(b, i)
+            })
+            .count()
     }
 
     /// Return the hash size (total signature length).
@@ -380,7 +394,12 @@ impl TernarySketch {
     }
 
     /// Add a trit to the sketch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `trit` is not -1, 0 or +1.
     pub fn add(&mut self, trit: Trit) {
+        assert!((NEG..=POS).contains(&trit), "{trit} is not a trit");
         let idx = (trit + 1) as usize; // 0, 1, or 2
         self.counts[idx] += 1;
         self.length += 1;
@@ -493,7 +512,7 @@ impl Default for TernarySketch {
 pub fn fingerprint32(trits: &[Trit]) -> u32 {
     let mut h: u32 = 0x811c9dc5; // FNV offset basis
     for &t in trits {
-        let byte = (t + 1) as u8; // 0, 1, or 2
+        let byte = (t as i16 + 1) as u8; // 0, 1, or 2
         h ^= byte as u32;
         h = h.wrapping_mul(0x01000193); // FNV prime
     }
@@ -504,7 +523,7 @@ pub fn fingerprint32(trits: &[Trit]) -> u32 {
 pub fn fingerprint64(trits: &[Trit]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325; // FNV-1a offset basis
     for &t in trits {
-        let byte = (t + 1) as u8;
+        let byte = (t as i16 + 1) as u8;
         h ^= byte as u64;
         h = h.wrapping_mul(0x100000001b3); // FNV-1a prime
     }

@@ -10,7 +10,7 @@ When working with ternary data, you often need to quickly compare, deduplicate, 
 
 - **TernaryHash** — Polynomial rolling hash with a Mersenne prime modulus, designed for ternary alphabets
 - **TernaryMinHash** — MinHash sketch for estimating Jaccard similarity between ternary sets
-- **TernaryBloomFilter** — Bloom filter with three-valued membership: `Yes`, `No`, `Maybe`
+- **TernaryBloomFilter** — Bloom filter over single trits, answering `No` or `Maybe`
 - **TernaryLSH** — Locality-sensitive hashing via banding for approximate nearest-neighbor search
 - **TernarySketch** — Compact summary statistics (counts, fingerprint, mean) mergeable across streams
 
@@ -80,7 +80,7 @@ println!("Hamming similarity: {:.3}", hamming_similarity(&data, &data));
 |---|---|
 | `TernaryHash` | Rolling polynomial hash (streaming or one-shot) |
 | `TernaryMinHash` | Jaccard similarity estimation via MinHash sketches |
-| `TernaryBloomFilter` | Probabilistic set membership with ternary results |
+| `TernaryBloomFilter` | Probabilistic membership: `No` or `Maybe` |
 | `TernaryMembership` | `Yes` / `No` / `Maybe` enum |
 | `TernaryLSH` | Band-based locality-sensitive hashing |
 | `TernarySketch` | Mergeable compact summary with fingerprint |
@@ -93,9 +93,9 @@ println!("Hamming similarity: {:.3}", hamming_similarity(&data, &data));
 
 **TernaryMinHash** maintains `k` independent hash functions and tracks the minimum value seen for each. Jaccard similarity is estimated by the fraction of matching minimum values between two sketches.
 
-**TernaryBloomFilter** uses `k` hash positions per element. A ternary membership query returns `No` (definitely absent), `Yes` (small set, likely present), or `Maybe` (present but possibly a false positive).
+**TernaryBloomFilter** uses `k` hash positions per element. A query returns `No` (definitely absent) or `Maybe` (present, or a false positive). It never returns `Yes`; the variant stays in the enum for other uses.
 
-**TernaryLSH** divides a trit vector's hash into bands. Two vectors are similarity candidates if any band matches — tunable sensitivity via band count and rows per band.
+**TernaryLSH** divides a trit vector's hash into bands. Two vectors are similarity candidates if any band matches — tunable sensitivity via band count and rows per band. A band counts only if both vectors have trits in it and they are equal. `hash()` still returns a value for a band past the end of a vector, so compare with `are_candidates`, not with raw hashes.
 
 **TernarySketch** maintains per-value counts `[neg, zero, pos]`, a rolling fingerprint, length, and weighted sum. Sketches can be merged for distributed aggregation.
 
@@ -108,11 +108,15 @@ println!("Hamming similarity: {:.3}", hamming_similarity(&data, &data));
 
 ## Known Limitations
 
-- **BloomFilter membership heuristic is fragile**: `TernaryBloomFilter::contains()` uses a hardcoded count threshold (≤3 → `Yes`, else → `Maybe`) to distinguish definite membership from possible false positives. This breaks down quickly — inserting more than 3 items means every match returns `Maybe`, even if the filter is sparse. The threshold should scale with filter capacity and item count.
+- **The Bloom filter holds single trits**: there are only three possible elements, so three flags would answer exactly. The filter is here for the interface, not to save space.
 
-- **MinHash operates on individual trits, not sets**: `TernaryMinHash::push()` hashes one trit at a time, so the sketch treats `[Pos, Pos, Pos]` as three separate items rather than a weighted set. This means Jaccard estimation reflects element frequency, not set membership — calling `push_slice(&[Pos, Pos])` twice gives a different result than `push(Pos)` four times.
+- **MinHash operates on individual trits**: `TernaryMinHash::push()` hashes one trit at a time, so it compares which of the three values each side has seen. Repeats and order change nothing. It is not a similarity of two vectors position by position. With 512 hashes the worst error against the exact set Jaccard was 0.045, over all pairs of non-empty vectors up to length 3.
 
-- **LSH band hashing ignores vector length**: `TernaryLSH::hash()` computes band signatures from the first `rows_per_band` elements of each band's range. If the input vector is shorter than `num_bands × rows_per_band`, later bands hash fewer elements, making short vectors more likely to collide spuriously.
+- **LSH needs vectors of one length**: a band cut short by the end of a vector matches only an equally short, equal band.
+
+- **Merged fingerprints are not stream fingerprints**: `a.merge(&b)` gives a different fingerprint from sketching the two sequences end to end. Counts, length and sum do add up.
+
+- **Input is not checked everywhere**: `Trit` is a plain `i8`. `TernarySketch::add` panics on a value outside -1..=1; the other types hash it like any other number.
 
 - **TernarySketch similarity is count-based, not order-aware**: `TernarySketch::similarity()` computes cosine similarity over per-value counts `[neg, zero, pos]`, discarding sequence order entirely. `[1, 0, -1]` and `[-1, 0, 1]` produce identical sketches (same counts), so similarity is 1.0 despite being opposite sequences.
 
