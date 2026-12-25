@@ -282,9 +282,7 @@ impl TernaryBloomFilter {
 
     /// Reset the filter.
     pub fn clear(&mut self) {
-        for word in &mut self.bits {
-            *word = 0;
-        }
+        self.bits.fill(0);
         self.count = 0;
     }
 }
