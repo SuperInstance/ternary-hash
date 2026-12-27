@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3
+
+- Documentation corrected against the code (hash digits are
+  `trit + 2` in {1,2,3}, not {0,1,2}), estimator theory with error
+  terms, measured worked example (`examples/worked_example.rs`),
+  references, cross-links only to published crates, crate metadata.
+  No API or behaviour changes.
+
 ## 0.1.2
 
 - `TernaryHash` no longer overflows on long input. 0.1.1 as published does.

@@ -19,7 +19,7 @@ When working with ternary data, you often need to quickly compare, deduplicate, 
 ```toml
 # Cargo.toml
 [dependencies]
-ternary-hash = "0.1"
+ternary-hash = "0.1.3"
 ```
 
 ```rust
@@ -89,7 +89,29 @@ println!("Hamming similarity: {:.3}", hamming_similarity(&data, &data));
 
 ## How It Works
 
-**TernaryHash** maps trits `{−1, 0, +1}` → `{0, 1, 2}` and applies polynomial rolling hash with base 31 and Mersenne prime modulus (2⁶¹ − 1).
+**TernaryHash** is the polynomial hash `h = h*31 + d (mod 2^61 - 1)`,
+where the digit `d` is `trit + 2`, i.e. trits `{-1, 0, +1}` map to
+digits `{1, 2, 3}`. Digits start at 1, not 0, so leading `Neutral`s
+change the hash: `[0]` and `[0, 0]` differ, as they should for a
+sequence hash. The modulus is the Mersenne prime `2^61 - 1`; the
+update widens to `u128` before reducing, so long inputs cannot
+overflow. This is a fingerprint for equality checks and bucketing,
+not a cryptographic hash — collisions are findable and there is no
+key. `with_params(base, modulus)` requires `modulus > 1`; a zero
+modulus panics on the first update.
+
+**Theory of the estimators.** MinHash (Broder 1997) estimates Jaccard
+similarity `J = |A ∩ B| / |A ∪ B|` by the fraction of `k` hash
+functions whose minima agree; the estimate is unbiased with standard
+error about `sqrt(J(1-J)/k)`. A Bloom filter (Bloom 1970) with `m`
+bits, `k` hashes and `n` inserted elements has false-positive rate
+about `(1 - e^(-kn/m))^k` — here `n <= 3`, since only three trits
+exist (see Limitations). Banded LSH (Indyk & Motwani 1998) makes two
+vectors candidates when any of `b` bands of `r` rows matches, an
+S-curve in similarity with threshold near `(1/b)^(1/r)` for the
+classic MinHash banding this is modelled on; this crate's bands are
+exact trit slices, so read that as the design analogy, not a proven
+bound for this code.
 
 **TernaryMinHash** maintains `k` independent hash functions and tracks the minimum value seen for each. Jaccard similarity is estimated by the fraction of matching minimum values between two sketches.
 
@@ -105,6 +127,25 @@ println!("Hamming similarity: {:.3}", hamming_similarity(&data, &data));
 2. **Approximate nearest-neighbor search** — Use LSH to prune candidates before expensive exact comparisons
 3. **Streaming aggregation** — Merge sketches from distributed ternary data sources without storing raw data
 4. **Real-time deduplication** — Bloom filters for ternary event streams where exact membership isn't required
+
+## Worked example (measured)
+
+`cargo run --example worked_example` prints:
+
+```text
+hash=00000000a22bdf43 fp32=8fbe6c6b fp64=6e387e071d90be8b
+minhash estimate=0.623 exact=0.667
+bloom pos_absent=false neg_absent=true est_fpr=0.000000
+sketch similarity=0.775 counts1=[0, 1, 2]
+hamming_similarity(data,data)=1.000
+```
+
+The MinHash line is the honest one: with `k = 512` hashes the
+estimate is 0.623 against an exact set Jaccard of 2/3 ≈ 0.667 — an
+error of 0.044, consistent with the `sqrt(J(1-J)/k) ≈ 0.021`
+standard error being a typical, not worst, deviation. Budget `k`
+from the error you can tolerate, and remember the sets here are sets
+of trit *values* (at most three elements), not positions.
 
 ## Known Limitations
 
@@ -122,28 +163,27 @@ println!("Hamming similarity: {:.3}", hamming_similarity(&data, &data));
 
 - **Rolling hash has no removal operation**: `TernaryHash` supports incremental `update()` but cannot remove old elements, so it cannot maintain a sliding-window hash without recomputing from scratch.
 
-## Ecosystem
+## Related crates
 
-Part of the **SuperInstance** ternary computing crate family:
+- [`ternary-types`](https://crates.io/crates/ternary-types) — the
+  shared `Ternary` enum (this crate uses a plain `i8` alias instead).
+- [`ternary-bloom-filter`](https://crates.io/crates/ternary-bloom-filter) —
+  a standalone ternary Bloom filter.
+- [`ternary-compression`](https://crates.io/crates/ternary-compression),
+  [`ternary-steganography`](https://crates.io/crates/ternary-steganography) —
+  sequence coding over the same alphabet.
 
-- `ternary-compression-v2` — Multi-algorithm ternary compression
-- `ternary-matrix` — Compact ternary matrix operations
-- `ternary-pca` — Principal component analysis on ternary values
-- `ternary-ga` — Genetic algorithms with ternary genomes
-- `ternary-reservoir` — Echo state networks with ternary nodes
-- `ternary-evolution-advanced` — Advanced evolutionary optimization
-- `ternary-geometry` — Geometric algorithms in ternary space
-- `ternary-causality` — Causal inference for ternary systems
-- `ternary-consensus` — Distributed consensus for ternary agents
+## References
+
+1. Broder, A. Z. (1997). "On the Resemblance and Containment of
+   Documents." *SEQUENCES '97*, 21–29. — MinHash.
+2. Bloom, B. H. (1970). "Space/Time Trade-offs in Hash Coding with
+   Allowable Errors." *Communications of the ACM* 13(7), 422–426.
+3. Indyk, P., Motwani, R. (1998). "Approximate Nearest Neighbors:
+   Towards Removing the Curse of Dimensionality." *STOC '98*, 604–613.
+4. Fowler, G., Noll, L. C., Vo, K.-P. FNV hash specification,
+   <http://www.isthe.com/chongo/tech/comp/fnv/>.
 
 ## License
 
 MIT
-
-## See Also
-- **ternary-codes** — related
-- **ternary-compression** — related
-- **ternary-diff** — related
-- **ternary-steganography** — related
-- **ternary-database** — related
-
